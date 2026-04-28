@@ -1,0 +1,17 @@
+{
+  "name": "sre-incident-triage-skill",
+  "version": "0.1.0",
+  "private": false,
+  "type": "module",
+  "description": "Evidence-first SRE incident triage skill with MCP-backed scripts.",
+  "scripts": {
+    "demo": "node scripts/triage_incident.mjs --incident inc-checkout-redis-pool --json"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.29.0",
+    "zod": "^4.1.12"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

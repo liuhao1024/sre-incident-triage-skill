@@ -1,0 +1,509 @@
+{
+  "generatedAt": "2026-04-28T14:30:00.000Z",
+  "services": [
+    {
+      "id": "svc-checkout-api",
+      "name": "checkout-api",
+      "displayName": "Checkout API",
+      "tier": "P0",
+      "environment": "prod",
+      "owner": "commerce-sre",
+      "oncall": "li-min",
+      "slack": "#sre-checkout",
+      "runtime": {
+        "cluster": "prod-eks-a",
+        "namespace": "checkout",
+        "image": "registry.local/checkout-api:2026.04.28-1210",
+        "replicas": 18,
+        "region": "ap-shanghai"
+      },
+      "slo": {
+        "availabilityPct": 99.95,
+        "p99LatencyMs": 450,
+        "errorRatePct": 0.2
+      },
+      "dependencies": ["redis-cache", "payment-worker", "user-profile-api"],
+      "tags": ["checkout", "revenue", "public-api"]
+    },
+    {
+      "id": "svc-payment-worker",
+      "name": "payment-worker",
+      "displayName": "Payment Worker",
+      "tier": "P0",
+      "environment": "prod",
+      "owner": "payment-sre",
+      "oncall": "chen-yu",
+      "slack": "#sre-payment",
+      "runtime": {
+        "cluster": "prod-eks-b",
+        "namespace": "payment",
+        "image": "registry.local/payment-worker:2026.04.27-1930",
+        "replicas": 24,
+        "region": "ap-shanghai"
+      },
+      "slo": {
+        "availabilityPct": 99.9,
+        "p99LatencyMs": 1200,
+        "errorRatePct": 0.3
+      },
+      "dependencies": ["payment-gateway", "kafka-orders", "risk-control-api"],
+      "tags": ["payment", "async", "revenue"]
+    },
+    {
+      "id": "svc-search-api",
+      "name": "search-api",
+      "displayName": "Search API",
+      "tier": "P1",
+      "environment": "prod",
+      "owner": "search-sre",
+      "oncall": "wang-lei",
+      "slack": "#sre-search",
+      "runtime": {
+        "cluster": "prod-eks-a",
+        "namespace": "search",
+        "image": "registry.local/search-api:2026.04.28-0905",
+        "replicas": 12,
+        "region": "ap-shanghai"
+      },
+      "slo": {
+        "availabilityPct": 99.8,
+        "p99LatencyMs": 800,
+        "errorRatePct": 0.5
+      },
+      "dependencies": ["search-index", "feature-flag", "recommend-api"],
+      "tags": ["search", "public-api"]
+    },
+    {
+      "id": "svc-redis-cache",
+      "name": "redis-cache",
+      "displayName": "Checkout Redis Cache",
+      "tier": "P0",
+      "environment": "prod",
+      "owner": "platform-cache",
+      "oncall": "zhou-qi",
+      "slack": "#platform-cache",
+      "runtime": {
+        "cluster": "elasticache-prod",
+        "namespace": "managed",
+        "image": "redis:7.2-managed",
+        "replicas": 3,
+        "region": "ap-shanghai"
+      },
+      "slo": {
+        "availabilityPct": 99.99,
+        "p99LatencyMs": 25,
+        "errorRatePct": 0.05
+      },
+      "dependencies": [],
+      "tags": ["cache", "stateful", "shared"]
+    }
+  ],
+  "changes": [
+    {
+      "id": "chg-checkout-redis-pool",
+      "service": "checkout-api",
+      "title": "Raise checkout Redis max_connections from 800 to 1600",
+      "status": "running",
+      "riskLevel": "medium",
+      "riskScore": 58,
+      "window": {
+        "start": "2026-04-28T14:05:00.000Z",
+        "end": "2026-04-28T15:00:00.000Z"
+      },
+      "summary": "Temporary mitigation for Redis connection pool exhaustion during checkout peak.",
+      "approvers": ["commerce-sre-lead", "platform-cache-oncall"],
+      "blastRadius": ["checkout-api", "redis-cache"],
+      "linkedIncidents": ["inc-checkout-redis-pool"],
+      "diff": {
+        "configPath": "configs/prod/checkout-api/redis.yaml",
+        "before": { "max_connections": 800, "pool_timeout_ms": 120 },
+        "after": { "max_connections": 1600, "pool_timeout_ms": 250 }
+      },
+      "rollbackPlan": [
+        "restore max_connections=800",
+        "roll checkout-api pods batch by batch",
+        "verify redis connected_clients < 700 and checkout p99 < 450ms"
+      ],
+      "validation": [
+        "checkout canary 5xx < 0.5% for 10m",
+        "redis rejected_connections stops increasing",
+        "payment queue lag does not increase"
+      ]
+    },
+    {
+      "id": "chg-search-canary-config",
+      "service": "search-api",
+      "title": "Enable vector ranking canary at 10%",
+      "status": "failed",
+      "riskLevel": "high",
+      "riskScore": 82,
+      "window": {
+        "start": "2026-04-28T09:10:00.000Z",
+        "end": "2026-04-28T10:00:00.000Z"
+      },
+      "summary": "Canary exposed missing SEARCH_VECTOR_TIMEOUT_MS configuration and caused 5xx on canary pods.",
+      "approvers": ["search-sre-lead"],
+      "blastRadius": ["search-api", "recommend-api"],
+      "linkedIncidents": ["inc-search-canary-5xx"],
+      "diff": {
+        "configPath": "configs/prod/search-api/feature-flags.yaml",
+        "before": { "vector_ranking_pct": 0, "vector_timeout_ms": null },
+        "after": { "vector_ranking_pct": 10, "vector_timeout_ms": null }
+      },
+      "rollbackPlan": [
+        "set vector_ranking_pct=0",
+        "restart canary deployment only",
+        "clear feature flag cache"
+      ],
+      "validation": [
+        "canary 5xx returns to baseline",
+        "search p99 < 800ms for 15m",
+        "no feature-flag cache errors"
+      ]
+    },
+    {
+      "id": "chg-payment-retry-policy",
+      "service": "payment-worker",
+      "title": "Tighten payment gateway retry budget",
+      "status": "scheduled",
+      "riskLevel": "medium",
+      "riskScore": 64,
+      "window": {
+        "start": "2026-04-28T16:00:00.000Z",
+        "end": "2026-04-28T16:30:00.000Z"
+      },
+      "summary": "Reduce retry amplification after gateway 429 bursts.",
+      "approvers": ["payment-sre-lead", "risk-control-owner"],
+      "blastRadius": ["payment-worker", "payment-gateway", "kafka-orders"],
+      "linkedIncidents": ["inc-payment-429-amplification"],
+      "diff": {
+        "configPath": "configs/prod/payment-worker/retry.yaml",
+        "before": { "max_attempts": 5, "base_delay_ms": 100, "jitter": false },
+        "after": { "max_attempts": 3, "base_delay_ms": 250, "jitter": true }
+      },
+      "rollbackPlan": [
+        "restore retry policy",
+        "pause low-priority settlement workers",
+        "verify kafka consumer lag drains"
+      ],
+      "validation": [
+        "gateway 429 does not exceed 2%",
+        "payment worker queue lag decreases for 10m",
+        "settlement success rate remains > 99.5%"
+      ]
+    }
+  ],
+  "alerts": [
+    {
+      "id": "alert-checkout-p99-high",
+      "service": "checkout-api",
+      "severity": "critical",
+      "status": "firing",
+      "startedAt": "2026-04-28T14:12:00.000Z",
+      "summary": "checkout-api P99 latency above SLO for 12m",
+      "labels": {
+        "slo": "checkout-api/p99",
+        "cluster": "prod-eks-a",
+        "namespace": "checkout"
+      },
+      "annotations": {
+        "runbook": "sre://runbooks/checkout-latency",
+        "dashboard": "sre://dashboards/checkout-api"
+      }
+    },
+    {
+      "id": "alert-redis-rejected-connections",
+      "service": "redis-cache",
+      "severity": "critical",
+      "status": "firing",
+      "startedAt": "2026-04-28T14:09:00.000Z",
+      "summary": "redis-cache rejected_connections increased by 1260 in 10m",
+      "labels": {
+        "slo": "redis-cache/errors",
+        "cluster": "elasticache-prod"
+      },
+      "annotations": {
+        "runbook": "sre://runbooks/redis-pool-exhaustion",
+        "dashboard": "sre://dashboards/redis-cache"
+      }
+    },
+    {
+      "id": "alert-payment-queue-lag",
+      "service": "payment-worker",
+      "severity": "warning",
+      "status": "firing",
+      "startedAt": "2026-04-28T13:55:00.000Z",
+      "summary": "payment-worker queue lag above 50k messages",
+      "labels": {
+        "queue": "payment.settlement",
+        "cluster": "prod-eks-b"
+      },
+      "annotations": {
+        "runbook": "sre://runbooks/payment-queue-lag",
+        "dashboard": "sre://dashboards/payment-worker"
+      }
+    }
+  ],
+  "incidents": [
+    {
+      "id": "inc-checkout-redis-pool",
+      "title": "Checkout API latency spike due to Redis pool exhaustion",
+      "status": "active",
+      "severity": "SEV1",
+      "startedAt": "2026-04-28T14:08:00.000Z",
+      "commander": "li-min",
+      "affectedServices": ["checkout-api", "redis-cache"],
+      "customerImpact": "Checkout confirmation latency increased; about 8.4% of checkout requests exceeded 2s.",
+      "suspectedCauses": [
+        {
+          "cause": "checkout-api Redis connection pool exhausted",
+          "confidence": 0.86,
+          "evidence": ["redis rejected_connections rising", "checkout logs show RedisPoolTimeout", "p99 tracks connected_clients"]
+        },
+        {
+          "cause": "payment-worker queue lag backpressure",
+          "confidence": 0.34,
+          "evidence": ["queue lag warning exists but checkout p99 started after redis saturation"]
+        }
+      ],
+      "timeline": [
+        { "time": "2026-04-28T14:05:00.000Z", "event": "config change chg-checkout-redis-pool started" },
+        { "time": "2026-04-28T14:08:00.000Z", "event": "checkout p99 crossed 1100ms" },
+        { "time": "2026-04-28T14:09:00.000Z", "event": "redis rejected_connections alert fired" },
+        { "time": "2026-04-28T14:12:00.000Z", "event": "checkout p99 alert fired" },
+        { "time": "2026-04-28T14:22:00.000Z", "event": "pool increase applied to 50% of pods" }
+      ],
+      "mitigations": [
+        "increase Redis pool timeout to 250ms",
+        "roll checkout-api pods by availability zone",
+        "temporarily disable non-critical checkout recommendations"
+      ],
+      "verificationSignals": ["checkout p99", "redis connected_clients", "redis rejected_connections", "checkout 5xx"]
+    },
+    {
+      "id": "inc-payment-429-amplification",
+      "title": "Payment retry amplification after gateway 429 burst",
+      "status": "active",
+      "severity": "SEV2",
+      "startedAt": "2026-04-28T13:52:00.000Z",
+      "commander": "chen-yu",
+      "affectedServices": ["payment-worker", "payment-gateway", "kafka-orders"],
+      "customerImpact": "Payment settlement delayed for low-priority orders; payment authorization still available.",
+      "suspectedCauses": [
+        {
+          "cause": "retry policy amplifies payment gateway 429 responses",
+          "confidence": 0.78,
+          "evidence": ["gateway 429 burst", "worker retry_attempts average increased", "consumer lag grows with retries"]
+        }
+      ],
+      "timeline": [
+        { "time": "2026-04-28T13:50:00.000Z", "event": "payment gateway started rate limiting batch traffic" },
+        { "time": "2026-04-28T13:55:00.000Z", "event": "payment queue lag warning fired" },
+        { "time": "2026-04-28T14:05:00.000Z", "event": "manual throttle applied to low-priority settlement" }
+      ],
+      "mitigations": ["reduce retry attempts", "enable jitter", "throttle low-priority settlements"],
+      "verificationSignals": ["payment queue lag", "gateway 429 rate", "settlement success rate"]
+    },
+    {
+      "id": "inc-search-canary-5xx",
+      "title": "Search canary 5xx after vector ranking flag",
+      "status": "mitigated",
+      "severity": "SEV2",
+      "startedAt": "2026-04-28T09:18:00.000Z",
+      "resolvedAt": "2026-04-28T09:47:00.000Z",
+      "commander": "wang-lei",
+      "affectedServices": ["search-api"],
+      "customerImpact": "10% canary traffic saw elevated search 5xx for 21 minutes.",
+      "suspectedCauses": [
+        {
+          "cause": "missing vector timeout config in canary deployment",
+          "confidence": 0.91,
+          "evidence": ["canary-only 5xx", "MissingConfig SEARCH_VECTOR_TIMEOUT_MS logs", "rollback restored baseline"]
+        }
+      ],
+      "timeline": [
+        { "time": "2026-04-28T09:10:00.000Z", "event": "search canary enabled at 10%" },
+        { "time": "2026-04-28T09:18:00.000Z", "event": "search 5xx crossed 3%" },
+        { "time": "2026-04-28T09:27:00.000Z", "event": "canary logs showed MissingConfig" },
+        { "time": "2026-04-28T09:41:00.000Z", "event": "feature flag rolled back to 0%" },
+        { "time": "2026-04-28T09:47:00.000Z", "event": "5xx returned to baseline" }
+      ],
+      "mitigations": ["rollback canary flag", "add preflight config validation"],
+      "verificationSignals": ["search 5xx", "canary pod logs", "feature flag cache errors"]
+    }
+  ],
+  "metrics": [
+    {
+      "service": "checkout-api",
+      "metric": "http.server.duration.p99",
+      "unit": "ms",
+      "points": [
+        ["2026-04-28T14:00:00.000Z", 420],
+        ["2026-04-28T14:05:00.000Z", 510],
+        ["2026-04-28T14:10:00.000Z", 1320],
+        ["2026-04-28T14:15:00.000Z", 1850],
+        ["2026-04-28T14:20:00.000Z", 1700],
+        ["2026-04-28T14:25:00.000Z", 980]
+      ]
+    },
+    {
+      "service": "checkout-api",
+      "metric": "http.server.errors.5xx_rate",
+      "unit": "pct",
+      "points": [
+        ["2026-04-28T14:00:00.000Z", 0.12],
+        ["2026-04-28T14:05:00.000Z", 0.18],
+        ["2026-04-28T14:10:00.000Z", 0.74],
+        ["2026-04-28T14:15:00.000Z", 1.25],
+        ["2026-04-28T14:20:00.000Z", 1.02],
+        ["2026-04-28T14:25:00.000Z", 0.44]
+      ]
+    },
+    {
+      "service": "redis-cache",
+      "metric": "redis.rejected_connections",
+      "unit": "count",
+      "points": [
+        ["2026-04-28T14:00:00.000Z", 0],
+        ["2026-04-28T14:05:00.000Z", 35],
+        ["2026-04-28T14:10:00.000Z", 420],
+        ["2026-04-28T14:15:00.000Z", 1260],
+        ["2026-04-28T14:20:00.000Z", 1580],
+        ["2026-04-28T14:25:00.000Z", 310]
+      ]
+    },
+    {
+      "service": "redis-cache",
+      "metric": "redis.connected_clients",
+      "unit": "count",
+      "points": [
+        ["2026-04-28T14:00:00.000Z", 612],
+        ["2026-04-28T14:05:00.000Z", 790],
+        ["2026-04-28T14:10:00.000Z", 816],
+        ["2026-04-28T14:15:00.000Z", 823],
+        ["2026-04-28T14:20:00.000Z", 1410],
+        ["2026-04-28T14:25:00.000Z", 1180]
+      ]
+    },
+    {
+      "service": "payment-worker",
+      "metric": "queue.lag",
+      "unit": "messages",
+      "points": [
+        ["2026-04-28T13:45:00.000Z", 8200],
+        ["2026-04-28T13:50:00.000Z", 22000],
+        ["2026-04-28T13:55:00.000Z", 56000],
+        ["2026-04-28T14:00:00.000Z", 84000],
+        ["2026-04-28T14:05:00.000Z", 91000],
+        ["2026-04-28T14:10:00.000Z", 76000]
+      ]
+    },
+    {
+      "service": "payment-worker",
+      "metric": "gateway.429_rate",
+      "unit": "pct",
+      "points": [
+        ["2026-04-28T13:45:00.000Z", 0.2],
+        ["2026-04-28T13:50:00.000Z", 2.8],
+        ["2026-04-28T13:55:00.000Z", 7.4],
+        ["2026-04-28T14:00:00.000Z", 8.2],
+        ["2026-04-28T14:05:00.000Z", 5.9],
+        ["2026-04-28T14:10:00.000Z", 3.1]
+      ]
+    },
+    {
+      "service": "search-api",
+      "metric": "http.server.errors.5xx_rate",
+      "unit": "pct",
+      "points": [
+        ["2026-04-28T09:05:00.000Z", 0.18],
+        ["2026-04-28T09:10:00.000Z", 0.22],
+        ["2026-04-28T09:15:00.000Z", 2.9],
+        ["2026-04-28T09:20:00.000Z", 4.7],
+        ["2026-04-28T09:30:00.000Z", 3.8],
+        ["2026-04-28T09:45:00.000Z", 0.31]
+      ]
+    }
+  ],
+  "logs": [
+    {
+      "timestamp": "2026-04-28T14:10:23.120Z",
+      "service": "checkout-api",
+      "level": "error",
+      "message": "RedisPoolTimeout: acquire connection exceeded 120ms",
+      "traceId": "trc-checkout-001",
+      "attributes": { "pod": "checkout-api-7db9d6c8c8-l7q9z", "route": "/v1/checkout/confirm" }
+    },
+    {
+      "timestamp": "2026-04-28T14:11:44.432Z",
+      "service": "checkout-api",
+      "level": "warn",
+      "message": "fallback recommendation disabled due to latency guard",
+      "traceId": "trc-checkout-002",
+      "attributes": { "guard": "checkout-latency", "thresholdMs": 1500 }
+    },
+    {
+      "timestamp": "2026-04-28T14:12:02.911Z",
+      "service": "redis-cache",
+      "level": "error",
+      "message": "ERR max number of clients reached",
+      "traceId": "trc-redis-001",
+      "attributes": { "node": "redis-cache-0002", "connectedClients": 823 }
+    },
+    {
+      "timestamp": "2026-04-28T13:55:31.226Z",
+      "service": "payment-worker",
+      "level": "warn",
+      "message": "payment gateway returned 429; retry attempt=4 nextDelayMs=800",
+      "traceId": "trc-pay-001",
+      "attributes": { "gateway": "pay-gw-a", "topic": "payment.settlement" }
+    },
+    {
+      "timestamp": "2026-04-28T14:02:18.004Z",
+      "service": "payment-worker",
+      "level": "warn",
+      "message": "consumer lag above threshold; pausing low priority settlement",
+      "traceId": "trc-pay-002",
+      "attributes": { "lag": 91000, "partition": 17 }
+    },
+    {
+      "timestamp": "2026-04-28T09:19:09.885Z",
+      "service": "search-api",
+      "level": "error",
+      "message": "MissingConfig: SEARCH_VECTOR_TIMEOUT_MS is required when vector ranking is enabled",
+      "traceId": "trc-search-001",
+      "attributes": { "pod": "search-api-canary-67dfb", "flag": "vector_ranking" }
+    },
+    {
+      "timestamp": "2026-04-28T09:42:55.018Z",
+      "service": "search-api",
+      "level": "info",
+      "message": "feature flag vector_ranking_pct rolled back to 0",
+      "traceId": "trc-search-rollback",
+      "attributes": { "actor": "search-sre-oncall" }
+    }
+  ],
+  "scenarios": [
+    {
+      "id": "checkout-redis-pool",
+      "name": "Checkout Redis pool exhaustion",
+      "incidentId": "inc-checkout-redis-pool",
+      "expectedPrimaryCause": "checkout-api Redis connection pool exhausted",
+      "expectedTools": ["cmdb.get_service", "observability.query_metrics", "observability.query_logs", "change.assess_change_risk", "incident.create_remediation_plan"]
+    },
+    {
+      "id": "payment-429",
+      "name": "Payment retry amplification",
+      "incidentId": "inc-payment-429-amplification",
+      "expectedPrimaryCause": "retry policy amplifies payment gateway 429 responses",
+      "expectedTools": ["cmdb.get_dependencies", "observability.query_metrics", "observability.query_logs", "change.assess_change_risk"]
+    },
+    {
+      "id": "search-canary",
+      "name": "Search canary 5xx",
+      "incidentId": "inc-search-canary-5xx",
+      "expectedPrimaryCause": "missing vector timeout config in canary deployment",
+      "expectedTools": ["change.get_change", "observability.query_logs", "incident.diagnose_incident"]
+    }
+  ]
+}

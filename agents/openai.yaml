@@ -1,0 +1,3 @@
+display_name: "SRE Incident Triage"
+short_description: "Evidence-first SRE incident diagnosis with MCP and scripts."
+default_prompt: "请按 SRE 事故流程诊断当前告警，先查证据，再给根因排序、止血和验证计划。"
